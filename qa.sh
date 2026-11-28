@@ -237,7 +237,10 @@ dig_count_field() {
 }
 
 dig_soa_serial() {
+	# Skip the question line (";. IN SOA"), which would match before
+	# the answer and yield an empty serial.
 	printf '%s\n' "$1" | awk '
+		/^;/ { next }
 		$4 == "SOA" { print $7; exit }
 		$3 == "SOA" { print $6; exit }
 	'
@@ -294,6 +297,35 @@ container_running() {
 	docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null | grep -q true
 }
 
+dump_container_debug() {
+	if ! resolve_container
+	then
+		printf 'QA    no container available for logs or ps\n'
+		return 0
+	fi
+	printf 'QA    docker logs %s\n' "${CONTAINER}"
+	docker logs "${CONTAINER}" 2>&1 || true
+	printf 'QA    docker exec %s ps\n' "${CONTAINER}"
+	dexec sh -c 'ps w 2>/dev/null || ps' 2>&1 || true
+}
+
+qa_abort() {
+	fail "$*"
+	dump_container_debug
+	printf '\nQA    %s passed, %s failed, %s skipped\n' \
+		"${passed}" "${failed}" "${skipped}"
+	exit 1
+}
+
+# A line from ps for the unbound daemon, not checkconf or the exporter.
+unbound_daemon_line() {
+	printf '%s\n' "$1" | awk '
+		/unbound-checkconf/ { next }
+		/unbound_exporter/ { next }
+		$2 == "unbound" && $0 ~ /\/unbound|[ \t]unbound([ \t]|$)/ { print; exit }
+	'
+}
+
 need_cmd dig
 need_cmd awk
 
@@ -330,6 +362,48 @@ else
 		printf 'QA    docker checks disabled (SKIP_DOCKER=%s)\n' "${SKIP_DOCKER}"
 	else
 		printf 'QA    docker not on PATH; container checks will be skipped\n'
+	fi
+fi
+
+# Before any DNS query: the container must still be up, unbound must
+# be in the process table, and unbound-checkconf must accept the
+# config. A bad config exits here, within seconds, with the logs.
+if resolve_container
+then
+	_up_deadline=$(( $(date +%s) + 10 ))
+	_unbound_line=
+	_pids=
+	while true
+	do
+		if container_running "${CONTAINER}"
+		then
+			_ps=$(dexec sh -c 'ps w 2>/dev/null || ps' 2>/dev/null || true)
+			_pids=$(dexec sh -c 'pidof unbound 2>/dev/null || true' 2>/dev/null || true)
+			_unbound_line=$(unbound_daemon_line "${_ps}")
+			if test -n "${_unbound_line}" || test -n "${_pids}"
+			then
+				break
+			fi
+		fi
+		if test "$(date +%s)" -ge "${_up_deadline}"
+		then
+			break
+		fi
+		sleep 1
+	done
+	if ! container_running "${CONTAINER}"
+	then
+		qa_abort "container ${CONTAINER} is not running"
+	fi
+	if test -z "${_unbound_line}" && test -z "${_pids}"
+	then
+		qa_abort "unbound is not running in ${CONTAINER}"
+	fi
+	if _cc=$(dexec /usr/sbin/unbound-checkconf /usr/local/etc/unbound.conf 2>&1)
+	then
+		pass "unbound is running and unbound-checkconf accepts the config"
+	else
+		qa_abort "unbound-checkconf failed before DNS checks: ${_cc}"
 	fi
 fi
 
@@ -371,19 +445,7 @@ if rec_short_has_answer
 then
 	pass "short probe rd=1 google.com A is NOERROR with ${_ans} answer(s)"
 else
-	fail "short probe rd=1 google.com A got no answer (status=${_st:-empty} answer=${_ans:-0}); +time=2 +tries=1"
-	if resolve_container
-	then
-		printf 'QA    docker logs %s\n' "${CONTAINER}"
-		docker logs "${CONTAINER}" 2>&1 || true
-		printf 'QA    docker exec %s ps\n' "${CONTAINER}"
-		dexec sh -c 'ps w 2>/dev/null || ps' 2>&1 || true
-	else
-		printf 'QA    no container available for logs or ps\n'
-	fi
-	printf '\nQA    %s passed, %s failed, %s skipped\n' \
-		"${passed}" "${failed}" "${skipped}"
-	exit 1
+	qa_abort "short probe rd=1 google.com A got no answer (status=${_st:-empty} answer=${_ans:-0}); +time=2 +tries=1"
 fi
 
 # ---------------------------------------------------------------------------
