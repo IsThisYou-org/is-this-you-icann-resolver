@@ -17,7 +17,8 @@
 #   DOH_URL (http://127.0.0.1:8080)  TLS_URL (unset)
 #   CONTAINER_NAME (is-this-you-icann-resolver)
 #   ROOT_SERVER (199.7.83.42, L-root)
-#   RD0_EXPECT (auto|referral|refused)
+#   RD0_EXPECT (auto). Non-root rd=0 is warmed with rd=1, then must
+#   be NOERROR from cache. REFUSED is not an expected rd=0 result.
 #   WAIT_FOR_ZONE (30)  ZONE_MAX_AGE_SECS (172800)  SOA_SERIAL_MAX_DELTA (2)
 #   SKIP_DOCKER, SKIP_DOH, SKIP_METRICS, REQUIRE_DOH
 
@@ -503,64 +504,29 @@ else
 	fi
 fi
 
-# rd=0 for a TLD. Master has for-downstream: no (RFC 8806), so REFUSED
-# is the expected Unbound behaviour when the name is not cached.
-# allow_snoop can still return a cached NOERROR. RD0_EXPECT=auto reads
-# the running config when it can, and expects a referral when
-# for-downstream is yes.
-_expect=${RD0_EXPECT}
-if test "${_expect}" = "auto"
+# Non-root rd=0. allow_snoop answers from cache. A cold cache is
+# SERVFAIL, not REFUSED, so warm the same name at rd=1 first. rd=0
+# must then be NOERROR with that data. The root SOA query above is
+# unchanged. RD0_EXPECT=auto selects this path.
+run_rec com. NS || true
+_warm_st=$(dig_header_status "${DIG_OUT}")
+_warm_ans=$(dig_count_field ANSWER "${DIG_OUT}")
+_warm_ans=${_warm_ans:-0}
+if test "${_warm_st}" != "NOERROR" || test "${_warm_ans}" -eq 0
 then
-	_expect=refused
-	if resolve_container
-	then
-		_conf=$(dexec sh -c 'cat /usr/local/etc/unbound.conf' 2>/dev/null || true)
-		_fd=$(printf '%s\n' "${_conf}" | awk '
-			$1 == "for-downstream:" { print $2; exit }
-		')
-		if test "${_fd}" = "yes"
-		then
-			_expect=referral
-		fi
-	fi
-	printf 'QA    RD0_EXPECT=auto -> %s\n' "${_expect}"
-fi
-
-run_norec com. NS || true
-_st=$(dig_header_status "${DIG_OUT}")
-_flags=$(dig_header_flags "${DIG_OUT}")
-_ans=$(dig_count_field ANSWER "${DIG_OUT}")
-_auth=$(dig_count_field AUTHORITY "${DIG_OUT}")
-_ans=${_ans:-0}
-_auth=${_auth:-0}
-if test "${_expect}" = "refused"
-then
-	if test "${_st}" = "REFUSED"
-	then
-		pass "rd=0 com. NS is REFUSED (expected with for-downstream: no)"
-	elif test "${_st}" = "NOERROR" && test "${_ans}" -gt 0
-	then
-		pass "rd=0 com. NS is NOERROR with answers (flags: ${_flags})"
-	elif test "${_st}" = "NOERROR" && test "${_auth}" -gt 0
-	then
-		pass "rd=0 com. NS is a referral (flags: ${_flags})"
-	else
-		fail "rd=0 com. NS: expected REFUSED (for-downstream: no) or a referral, got status=${_st} flags='${_flags}' answer=${_ans} authority=${_auth}"
-	fi
-elif test "${_st}" = "REFUSED"
-then
-	fail "rd=0 com. NS was REFUSED (for-downstream is probably no; set RD0_EXPECT=refused if that is intended)"
-elif test "${_st}" != "NOERROR"
-then
-	fail "rd=0 com. NS: expected a referral or in-zone NOERROR, got status=${_st}"
-elif test "${_ans}" -eq 0 && test "${_auth}" -eq 0
-then
-	fail "rd=0 com. NS: NOERROR but no answer or authority records"
-elif flags_has "${_flags}" aa && test "${_ans}" -gt 0
-then
-	pass "rd=0 com. NS is an in-zone AA answer (flags: ${_flags})"
+	fail "rd=1 com. NS (cache warm): expected NOERROR with answers, got status=${_warm_st:-empty} answer=${_warm_ans}"
 else
-	pass "rd=0 com. NS is a referral and not REFUSED (flags: ${_flags} authority=${_auth})"
+	run_norec com. NS || true
+	_st=$(dig_header_status "${DIG_OUT}")
+	_flags=$(dig_header_flags "${DIG_OUT}")
+	_ans=$(dig_count_field ANSWER "${DIG_OUT}")
+	_ans=${_ans:-0}
+	if test "${_st}" = "NOERROR" && test "${_ans}" -gt 0
+	then
+		pass "rd=0 com. NS is NOERROR with ${_ans} cached answer(s) (flags: ${_flags})"
+	else
+		fail "rd=0 com. NS: expected NOERROR with cached answers after rd=1, got status=${_st:-empty} flags='${_flags}' answer=${_ans}"
+	fi
 fi
 
 # rd=1 google.com must be a real answer, not a TLD referral.
